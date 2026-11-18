@@ -1,9 +1,10 @@
-import os, secrets, hashlib, json, time, io, csv
+import os, secrets, hashlib, hmac, json, time, io, csv
+from urllib.parse import parse_qs
 from datetime import datetime, timezone, timedelta, date
 from contextlib import contextmanager
 from typing import Optional
-from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Query
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Query, Request
+from fastapi.responses import FileResponse, StreamingResponse, Response, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import psycopg
@@ -12,13 +13,178 @@ from psycopg.types.json import Jsonb
 from openpyxl import load_workbook, Workbook
 from core import password_hash, verify_password, as_base, available_units
 
-app=FastAPI(title='Inventory V5.0 Migration DEV',docs_url='/api/docs')
+app = FastAPI(
+    title="Inventory V5.0 Railway Staging",
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None
+)
 DB_CONFIG={
     'host':os.environ.get('DB_HOST','db'),
     'dbname':os.environ.get('DB_NAME','inventory_dev'),
     'user':os.environ.get('DB_USER','inventory'),
     'password':os.environ.get('DB_PASSWORD',''),
 }
+
+# ===== RAILWAY STAGING ACCESS GATE =====
+
+STAGING_MODE = os.environ.get("STAGING_MODE", "0") == "1"
+STAGING_GATE_PASSWORD = os.environ.get("STAGING_GATE_PASSWORD", "")
+
+GATE_COOKIE = "inventory_staging_access"
+GATE_SESSION_SECONDS = 8 * 60 * 60
+
+_gate_attempts = {}
+
+def _gate_signature(expires):
+    return hmac.new(
+        STAGING_GATE_PASSWORD.encode("utf-8"),
+        str(expires).encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+
+def _gate_valid(cookie):
+    if not cookie or "." not in cookie:
+        return False
+
+    try:
+        expires_text, signature = cookie.split(".", 1)
+        expires = int(expires_text)
+
+        if expires <= int(time.time()):
+            return False
+
+        expected = _gate_signature(expires)
+        return hmac.compare_digest(signature, expected)
+    except (ValueError, TypeError):
+        return False
+
+def _gate_login_page(message=""):
+    error_html = (
+        '<p style="color:#b91c1c">Password salah atau akses ditolak.</p>'
+        if message else ""
+    )
+
+    html = """
+    <!DOCTYPE html>
+    <html lang="id">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>Inventory V5.0 - Staging Access</title>
+    </head>
+    <body style="font-family:Arial;background:#f1f5f9;
+                 display:grid;place-items:center;min-height:90vh">
+        <main style="background:white;padding:30px;
+                     border-radius:12px;max-width:360px;width:85%">
+            <h2>Inventory V5.0</h2>
+            <p>Railway Staging - Akses Terbatas</p>
+            ERROR_PLACEHOLDER
+            <form method="post" action="/__staging_login">
+                <input type="password" name="password"
+                       placeholder="Password Staging"
+                       autocomplete="current-password" required
+                       style="padding:12px;width:90%">
+                <button type="submit"
+                        style="margin-top:15px;padding:12px;
+                               width:100%;cursor:pointer">
+                    Masuk ke Staging
+                </button>
+            </form>
+        </main>
+    </body>
+    </html>
+    """
+    return HTMLResponse(
+        html.replace("ERROR_PLACEHOLDER", error_html),
+        headers={"Cache-Control": "no-store"}
+    )
+
+@app.middleware("http")
+async def staging_access_gate(request: Request, call_next):
+    if not STAGING_MODE:
+        return await call_next(request)
+
+    # Jangan izinkan akses jika password belum dikonfigurasi.
+    if not STAGING_GATE_PASSWORD:
+        return Response(
+            "Staging gate belum dikonfigurasi",
+            status_code=503
+        )
+
+    # Railway menggunakan endpoint ini untuk healthcheck.
+    if request.url.path == "/api/health":
+        return await call_next(request)
+
+    # Pengguna yang sudah memiliki sesi Staging valid.
+    cookie = request.cookies.get(GATE_COOKIE)
+    if _gate_valid(cookie):
+        return await call_next(request)
+
+    if (
+        request.url.path == "/__staging_login"
+        and request.method == "POST"
+    ):
+        ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+
+        attempts = [
+            t for t in _gate_attempts.get(ip, [])
+            if now - t < 300
+        ]
+
+        if len(attempts) >= 10:
+            return Response(
+                "Terlalu banyak percobaan. Coba lagi nanti.",
+                status_code=429
+            )
+
+        body = await request.body()
+        if len(body) > 4096:
+            return Response("Request terlalu besar", status_code=413)
+
+        form = parse_qs(body.decode("utf-8", errors="replace"))
+        supplied = form.get("password", [""])[0]
+
+        if hmac.compare_digest(
+            supplied.encode("utf-8"),
+            STAGING_GATE_PASSWORD.encode("utf-8")
+        ):
+            _gate_attempts.pop(ip, None)
+
+            expires = int(time.time()) + GATE_SESSION_SECONDS
+            token = str(expires) + "." + _gate_signature(expires)
+
+            response = RedirectResponse("/", status_code=303)
+            response.set_cookie(
+                key=GATE_COOKIE,
+                value=token,
+                max_age=GATE_SESSION_SECONDS,
+                httponly=True,
+                secure=True,
+                samesite="strict",
+                path="/"
+            )
+            return response
+
+        attempts.append(now)
+        _gate_attempts[ip] = attempts
+        return _gate_login_page("invalid")
+
+    if request.url.path == "/__staging_login":
+        if request.method == "GET":
+            return _gate_login_page()
+        return Response("Method not allowed", status_code=405)
+
+    if request.url.path.startswith("/api/"):
+        return Response(
+            "Akses Staging diperlukan",
+            status_code=401
+        )
+
+    return _gate_login_page()
+
+# ===== END STAGING ACCESS GATE =====
 
 @contextmanager
 def database():
