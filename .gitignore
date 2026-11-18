@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+*.dump
+*.backup
+*.sql.backup
+inventory_backup_*
+__pycache__/
+.venv/
+reference/
