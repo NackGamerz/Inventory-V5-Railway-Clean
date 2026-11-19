@@ -271,7 +271,7 @@ def items(search:str='',limit:int=Query(100,ge=1,le=500),authorization:Optional[
     return [item_public(r) for r in rows]
 @app.post('/api/items')
 def add_item(d:ItemIn,authorization:Optional[str]=Header(None)):
-    u=actor(authorization);ensure_role(u);validate_units(d)
+    u=actor(authorization);ensure_role(u,('Developer','Admin','Operator'));validate_units(d)
     try:
         with database() as c:
             row=c.execute('''INSERT INTO items(code,name,base_unit,display_unit,pack_name,pack_qty,box_name,box_packs,category_id)
@@ -327,7 +327,7 @@ def insert_movement(c,u,d:MovementIn):
 
 @app.post('/api/movements')
 def movement(d:MovementIn,authorization:Optional[str]=Header(None)):
-    u=actor(authorization);ensure_role(u)
+    u=actor(authorization);ensure_role(u,('Developer','Admin','Operator'))
     start=time.perf_counter()
     with database() as c:result=insert_movement(c,u,d)
     result['server_ms']=round((time.perf_counter()-start)*1000,2)
@@ -480,7 +480,7 @@ class UserIn(BaseModel):username:str;password:str=Field(min_length=10);role:str
 @app.post('/api/users')
 def add_user(d:UserIn,authorization:Optional[str]=Header(None)):
     u=actor(authorization);ensure_role(u)
-    if d.role not in ('Developer','Admin','Manajemen'):fail('Role tidak valid')
+    if d.role not in ('Developer','Admin','Operator'):fail('Role tidak valid')
     try:
         with database() as c:
             r=c.execute('INSERT INTO users(username,password_hash,role) VALUES(%s,%s,%s) RETURNING id,username,role',(d.username.strip(),password_hash(d.password),d.role)).fetchone()
@@ -547,7 +547,7 @@ class PasswordChange(BaseModel):
     password:str=Field(min_length=10,max_length=256)
 
 def valid_role(role):
-    if role not in ('Developer','Admin','Manajemen'):fail('Role tidak valid')
+    if role not in ('Developer','Admin','Operator'):fail('Role tidak valid')
 
 def protect_last_developer(c, user_id, new_role, new_active):
     target=c.execute('SELECT id,role,active FROM users WHERE id=%s FOR UPDATE',(user_id,)).fetchone()
