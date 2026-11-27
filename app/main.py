@@ -14,7 +14,7 @@ from openpyxl import load_workbook, Workbook
 from core import password_hash, verify_password, as_base, available_units
 
 app = FastAPI(
-    title="Inventory V5.0 Railway Staging",
+    title="Inventory V5.1 Development",
     docs_url=None,
     redoc_url=None,
     openapi_url=None
@@ -299,8 +299,9 @@ class MovementIn(BaseModel):
     request_key:str=Field(min_length=8,max_length=100)
     item_id:int;direction:str;qty:int=Field(gt=0);unit:str
     note:str='';supplier_id:Optional[int]=None;team_id:Optional[int]=None;wishlist_id:Optional[int]=None
+    responsible_member_id:Optional[int]=None;receiver_member_id:Optional[int]=None
 
-def insert_movement(c,u,d:MovementIn):
+def insert_movement(c,u,d:MovementIn,skip_approval=False):
     existing=c.execute('SELECT id,qty_base FROM movements WHERE request_key=%s',(d.request_key,)).fetchone()
     if existing:return {'id':existing['id'],'qty_base':existing['qty_base'],'duplicate':True}
     if d.direction not in ('in','out'):fail('Arah transaksi tidak valid')
@@ -309,6 +310,27 @@ def insert_movement(c,u,d:MovementIn):
     existing=c.execute('SELECT id,qty_base FROM movements WHERE request_key=%s',(d.request_key,)).fetchone()
     if existing:return {'id':existing['id'],'qty_base':existing['qty_base'],'duplicate':True}
     base_qty=as_base(d.qty,d.unit,item)
+    if d.direction=='out' and item['approval_threshold_base'] is not None and base_qty>=item['approval_threshold_base'] and not skip_approval:
+        fail('Jumlah membutuhkan persetujuan Admin. Gunakan Permintaan Barang Keluar.',409)
+    if d.team_id is not None and not c.execute('SELECT 1 FROM teams WHERE id=%s',(d.team_id,)).fetchone():
+        fail('Divisi tidak ditemukan',404)
+    # Penanggung jawab berasal dari Supplier; penerima berasal dari anggota Divisi.
+    # responsible_member_id lama tetap didefinisikan supaya data historis kompatibel,
+    # namun transaksi baru tidak lagi dapat memakai anggota sebagai penanggung jawab.
+    if d.responsible_member_id is not None:
+        fail('Penanggung Jawab harus dipilih dari Supplier, bukan Anggota Divisi',400)
+    responsible_name=''
+    if d.supplier_id is not None:
+        supplier=c.execute('SELECT name FROM suppliers WHERE id=%s',(d.supplier_id,)).fetchone()
+        if not supplier:fail('Supplier tidak ditemukan',404)
+        responsible_name=supplier['name']
+    receiver_name=''
+    if d.receiver_member_id is not None:
+        if d.team_id is None:fail('Pilih Divisi untuk Penerima Barang')
+        member=c.execute('SELECT name FROM team_members WHERE id=%s AND team_id=%s AND active=TRUE',
+                         (d.receiver_member_id,d.team_id)).fetchone()
+        if not member:fail('Penerima tidak sesuai Divisi atau sudah nonaktif',409)
+        receiver_name=member['name']
     if d.direction=='out' and item['stock_base']<base_qty:fail('Stok tidak mencukupi',409)
     if d.wishlist_id is not None:
         w=c.execute('SELECT * FROM wishlists WHERE id=%s AND archived=FALSE FOR UPDATE',(d.wishlist_id,)).fetchone()
@@ -319,9 +341,11 @@ def insert_movement(c,u,d:MovementIn):
         if already+base_qty>target:fail('Jumlah diterima melebihi rencana',409)
     delta=base_qty if d.direction=='in' else -base_qty
     c.execute('UPDATE items SET stock_base=stock_base+%s WHERE id=%s',(delta,d.item_id))
-    m=c.execute('''INSERT INTO movements(request_key,item_id,direction,qty_input,unit,qty_base,note,supplier_id,team_id,wishlist_id,created_by)
-      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id''',
-      (d.request_key,d.item_id,d.direction,d.qty,d.unit,base_qty,d.note,d.supplier_id,d.team_id,d.wishlist_id,u['id'])).fetchone()
+    m=c.execute('''INSERT INTO movements(request_key,item_id,direction,qty_input,unit,qty_base,note,supplier_id,team_id,wishlist_id,created_by,
+      responsible_member_id,receiver_member_id,responsible_name,receiver_name)
+      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id''',
+      (d.request_key,d.item_id,d.direction,d.qty,d.unit,base_qty,d.note,d.supplier_id,d.team_id,d.wishlist_id,u['id'],
+       None,d.receiver_member_id,responsible_name,receiver_name)).fetchone()
     audit(c,u,'movement.create',{'movement_id':m['id'],'direction':d.direction,'qty_base':base_qty})
     return {'id':m['id'],'qty_base':base_qty,'duplicate':False}
 
@@ -336,8 +360,10 @@ def movement(d:MovementIn,authorization:Optional[str]=Header(None)):
 def list_movements(limit:int=Query(100,ge=1,le=500),authorization:Optional[str]=Header(None)):
     actor(authorization)
     with database() as c:
-        rows=c.execute('''SELECT m.id,m.direction,m.qty_input,m.unit,m.qty_base,m.note,m.created_at,m.cancelled_at,i.code,i.name
-            FROM movements m JOIN items i ON m.item_id=i.id ORDER BY m.id DESC LIMIT %s''',(limit,)).fetchall()
+        rows=c.execute('''SELECT m.id,m.direction,m.qty_input,m.unit,m.qty_base,m.note,m.created_at,m.cancelled_at,
+            m.responsible_name,m.receiver_name,COALESCE(t.name,'') AS team_name,
+            i.code,i.name FROM movements m JOIN items i ON m.item_id=i.id
+            LEFT JOIN teams t ON t.id=m.team_id ORDER BY m.id DESC LIMIT %s''',(limit,)).fetchall()
     return rows
 @app.post('/api/movements/{movement_id}/cancel')
 def cancel_movement(movement_id:int,authorization:Optional[str]=Header(None)):
@@ -409,6 +435,28 @@ def summary(authorization:Optional[str]=Header(None)):
         outgoing=c.execute("SELECT COUNT(*) n FROM movements WHERE direction='out' AND cancelled_at IS NULL").fetchone()['n']
     return {'items':inventory['n'],'stock_base_sum_mixed_units':inventory['total'],'movements_in':incoming,'movements_out':outgoing}
 
+# V5.1 dashboard: aggregated per Master Barang item, read-only and period-scoped.
+@app.get('/api/dashboard-item-charts')
+def dashboard_item_charts(period:str='monthly', authorization:Optional[str]=Header(None)):
+    actor(authorization)
+    windows={'daily':'30 days','weekly':'16 weeks','monthly':'12 months','yearly':'5 years'}
+    if period not in windows:fail('Periode grafik tidak valid',400)
+    window=windows[period]
+    with database() as c:
+        rows=c.execute(f'''SELECT i.id,i.code,i.name,i.base_unit,
+          COALESCE(SUM(m.qty_base) FILTER (WHERE m.direction='in'),0) AS qty_in,
+          COALESCE(SUM(m.qty_base) FILTER (WHERE m.direction='out'),0) AS qty_out,
+          COUNT(m.id) AS frequency
+          FROM items i LEFT JOIN movements m ON m.item_id=i.id
+            AND m.cancelled_at IS NULL AND m.created_at >= NOW()-interval '{window}'
+          GROUP BY i.id,i.code,i.name,i.base_unit
+          HAVING COUNT(m.id)>0
+          ORDER BY COUNT(m.id) DESC,i.code''').fetchall()
+    items=[{'id':r['id'],'code':r['code'],'name':r['name'],
+            'base_unit':r['base_unit'],'qty_in':int(r['qty_in']),
+            'qty_out':int(r['qty_out']),'frequency':int(r['frequency'])} for r in rows]
+    return {'period':period,'items':items,'total_frequency':sum(r['frequency'] for r in items)}
+
 # Milestone 4: statistik dashboard V4.6 menggunakan query agregasi PostgreSQL.
 # Tidak menjumlahkan stok antar-satuan barang yang tidak kompatibel.
 @app.get('/api/dashboard-v46')
@@ -453,7 +501,6 @@ def dashboard_v46(period:str='monthly',authorization:Optional[str]=Header(None))
       'inbound':counters.get('in',0),'outbound':counters.get('out',0),
       'chart':chart,'categories':categories,'top_items':top_items,'top_suppliers':top_suppliers}
 
-@app.get('/api/{kind}')
 def list_reference(kind:str,authorization:Optional[str]=Header(None)):
     actor(authorization)
     if kind not in ('categories','suppliers','teams','users','audit'):fail('Tidak ditemukan',404)
@@ -612,6 +659,10 @@ def delete_reference(kind:str,ref_id:int,authorization:Optional[str]=Header(None
         table,col=related[kind]
         if c.execute('SELECT 1 FROM '+table+' WHERE '+col+'=%s LIMIT 1',(ref_id,)).fetchone():
             fail('Data sudah digunakan dan tidak boleh dihapus. Silakan ubah nama.',409)
+        if kind=='suppliers' and c.execute('SELECT 1 FROM outgoing_requests WHERE supplier_id=%s LIMIT 1',(ref_id,)).fetchone():
+            fail('Supplier sudah digunakan dalam permintaan barang keluar. Ubah namanya saja.',409)
+        if kind=='teams' and c.execute('SELECT 1 FROM team_members WHERE team_id=%s LIMIT 1',(ref_id,)).fetchone():
+            fail('Divisi masih memiliki anggota. Nonaktifkan anggota atau ubah nama Divisi.',409)
         r=c.execute('DELETE FROM '+kind+' WHERE id=%s RETURNING id',(ref_id,)).fetchone()
         if not r:fail('Data tidak ditemukan',404)
         audit(c,u,kind+'.delete',{'id':ref_id})
@@ -644,20 +695,85 @@ def report_movements_csv(date_from:date,date_to:date,authorization:Optional[str]
     if date_to<date_from or (date_to-date_from).days>366:fail('Rentang tanggal tidak valid / maksimal 366 hari')
     with database() as c:
         rows=c.execute('''SELECT m.id,m.created_at,i.code,i.name,m.direction,m.qty_input,m.unit,m.qty_base,i.base_unit,
-            m.note,COALESCE(t.name,'') AS team,COALESCE(s.name,'') AS supplier,COALESCE(u.username,'') AS actor
+            m.note,COALESCE(t.name,'') AS team,m.responsible_name AS supplier,COALESCE(u.username,'') AS actor,
+            m.responsible_name AS responsible,m.receiver_name AS receiver
             FROM movements m JOIN items i ON i.id=m.item_id
             LEFT JOIN teams t ON t.id=m.team_id LEFT JOIN suppliers s ON s.id=m.supplier_id
             LEFT JOIN users u ON u.id=m.created_by
             WHERE m.cancelled_at IS NULL AND m.created_at >= %s AND m.created_at < (%s::date + INTERVAL '1 day')
             ORDER BY m.id''',(date_from,date_to)).fetchall()
     output=io.StringIO();writer=csv.writer(output)
-    writer.writerow(['ID','Waktu','Kode','Nama Barang','Arah','Jumlah','Satuan','Jumlah Dasar','Satuan Dasar','Catatan','Tim','Supplier','Pengguna'])
+    writer.writerow(['ID','Waktu','Kode','Nama Barang','Arah','Jumlah','Satuan','Jumlah Dasar','Satuan Dasar','Catatan','Tim','Supplier','Pengguna','Penanggung Jawab','Penerima'])
     for r in rows:
         def safe(v):
             s=str(v or '')
             return "'"+s if s.lstrip().startswith(('=','+','-','@')) else s
-        writer.writerow([safe(r[k]) for k in ['id','created_at','code','name','direction','qty_input','unit','qty_base','base_unit','note','team','supplier','actor']])
+        writer.writerow([safe(r[k]) for k in ['id','created_at','code','name','direction','qty_input','unit','qty_base','base_unit','note','team','supplier','actor','responsible','receiver']])
     return StreamingResponse(iter(['\ufeff',output.getvalue()]),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':'attachment; filename="inventory_laporan_transaksi.csv"'})
+
+from v51 import register_v51
+register_v51(app,database,actor,ensure_role,fail,audit,get_item,insert_movement,MovementIn,as_base)
+# STEP 176E: Read-only breakdown of active Master Barang by code prefix.
+@app.get('/api/dashboard-code-groups')
+def dashboard_code_groups(authorization:Optional[str]=Header(None)):
+    actor(authorization)
+    import re
+    with database() as c:
+        records=c.execute('SELECT code,name FROM items WHERE active=TRUE ORDER BY code,name').fetchall()
+    groups={}
+    for item in records:
+        raw=(item['code'] or '').strip()
+        prefix=re.split(r'[-_/\.\s]+',raw,maxsplit=1)[0].upper() if raw else 'TANPA-KODE'
+        name=(item['name'] or '').strip()
+        family=re.split(r'\s+[-–—]\s+',name,maxsplit=1)[0].strip() or name or 'Tanpa nama'
+        if prefix not in groups:
+            groups[prefix]={'prefix':prefix,'family':family,'count':0}
+        groups[prefix]['count']+=1
+    ordered=sorted(groups.values(),key=lambda g:(-g['count'],g['prefix']))
+    return {'total_items':len(records),'groups':ordered,'group_count':len(ordered)}
+
+
+# STEP 176G: Read-only, complete item-level dashboard data.
+# Endpoint must be registered before generic /api/{kind}.
+@app.get('/api/dashboard-card-items')
+def dashboard_card_items(period:str='monthly', authorization:Optional[str]=Header(None)):
+    actor(authorization)
+    windows={'daily':'30 days','weekly':'16 weeks','monthly':'12 months','yearly':'5 years'}
+    if period not in windows:
+        fail('Periode grafik tidak valid',400)
+    window=windows[period]
+    import re
+    with database() as c:
+        rows=c.execute(f'''SELECT i.id,i.code,i.name,i.base_unit,i.stock_base,
+            COALESCE(SUM(m.qty_base) FILTER (WHERE m.direction='in'),0) AS qty_in,
+            COALESCE(SUM(m.qty_base) FILTER (WHERE m.direction='out'),0) AS qty_out,
+            COUNT(m.id) FILTER (WHERE m.direction='in') AS freq_in,
+            COUNT(m.id) FILTER (WHERE m.direction='out') AS freq_out
+          FROM items i LEFT JOIN movements m ON m.item_id=i.id
+            AND m.cancelled_at IS NULL AND m.created_at >= NOW()-interval '{window}'
+          WHERE i.active=TRUE
+          GROUP BY i.id,i.code,i.name,i.base_unit,i.stock_base
+          ORDER BY i.code,i.name''').fetchall()
+    items=[]
+    for r in rows:
+        raw=(r['code'] or '').strip()
+        prefix=re.split(r'[-_/\.\s]+',raw,maxsplit=1)[0].upper() if raw else 'TANPA-KODE'
+        items.append({'id':r['id'],'code':r['code'],'name':r['name'],
+            'prefix':prefix,'base_unit':r['base_unit'],
+            'stock_base':int(r['stock_base'] or 0),
+            'qty_in':int(r['qty_in'] or 0),'qty_out':int(r['qty_out'] or 0),
+            'freq_in':int(r['freq_in'] or 0),'freq_out':int(r['freq_out'] or 0)})
+    return {'period':period,'items':items,
+        'total_items':len(items),
+        'stocked_items':sum(x['stock_base']>0 for x in items),
+        'total_in_events':sum(x['freq_in'] for x in items),
+        'total_out_events':sum(x['freq_out'] for x in items)}
+
+# Register generic endpoint LAST so specific V5.1 endpoints have precedence.
+app.add_api_route('/api/{kind}',list_reference,methods=['GET'])
+
+@app.get('/v51.js')
+def v51_js():return FileResponse('static/v51.js',media_type='application/javascript')
 
 @app.get('/')
 def home():return FileResponse('static/index.html')
