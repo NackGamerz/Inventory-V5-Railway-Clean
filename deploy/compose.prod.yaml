@@ -5,7 +5,7 @@ name: inventaris
 
 services:
   db:
-    image: postgres:${PG_MAJOR:-17}
+    image: postgres:${PG_MAJOR:-18}
     restart: unless-stopped
     environment:
       POSTGRES_USER: postgres
@@ -13,7 +13,7 @@ services:
       INVENTARIS_DB_PASSWORD: ${INVENTARIS_DB_PASSWORD:?Isi INVENTARIS_DB_PASSWORD di deploy/.env}
     volumes:
       # Untuk PostgreSQL 18 ke atas, ganti target menjadi /var/lib/postgresql
-      - pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql
       - ./db-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Lewat TCP (127.0.0.1) agar tidak "sehat" selama tahap inisialisasi
