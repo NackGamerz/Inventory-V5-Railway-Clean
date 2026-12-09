@@ -1,0 +1,6 @@
+# Caddy membuat dan memperbarui sertifikat HTTPS secara otomatis
+# untuk domain di APP_DOMAIN (diisi lewat deploy/.env).
+{$APP_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy app:{$APP_PORT:8000}
+}

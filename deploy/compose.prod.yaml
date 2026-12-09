@@ -1,0 +1,70 @@
+# Compose produksi sistem inventaris di VPS Hostinger.
+# Jalankan dari folder deploy/:
+#   docker compose -f compose.prod.yaml up -d --build
+name: inventaris
+
+services:
+  db:
+    image: postgres:${PG_MAJOR:-17}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Isi POSTGRES_PASSWORD di deploy/.env}
+      INVENTARIS_DB_PASSWORD: ${INVENTARIS_DB_PASSWORD:?Isi INVENTARIS_DB_PASSWORD di deploy/.env}
+    volumes:
+      # Untuk PostgreSQL 18 ke atas, ganti target menjadi /var/lib/postgresql
+      - pgdata:/var/lib/postgresql/data
+      - ./db-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      # Lewat TCP (127.0.0.1) agar tidak "sehat" selama tahap inisialisasi
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks: [db_net]
+    mem_limit: 1g
+
+  app:
+    build:
+      context: ../app
+    restart: unless-stopped
+    env_file: app.env
+    environment:
+      DATABASE_URL: postgresql://inventaris_app:${INVENTARIS_DB_PASSWORD}@db:5432/inventaris
+      PORT: ${APP_PORT:-8000}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [db_net, web]
+    mem_limit: 768m
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Isi APP_DOMAIN di deploy/.env}
+      APP_PORT: ${APP_PORT:-8000}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on: [app]
+    networks: [web]
+
+networks:
+  # internal: true -> PostgreSQL tidak bisa dijangkau dari internet
+  db_net:
+    internal: true
+  web: {}
+
+volumes:
+  pgdata:
+    name: platform_pgdata
+  caddy_data:
+    name: platform_caddy_data
+  caddy_config:
+    name: platform_caddy_config
